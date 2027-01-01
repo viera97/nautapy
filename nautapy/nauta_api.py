@@ -506,7 +506,7 @@ class NautaProtocol(object):
             raise NautaException("El portal devolvió una respuesta vacía para el tiempo restante")
 
         if "errorop" in text.lower():
-            raise NautaException("No se pudo consultar el tiempo restante ({}): sesión expirada o inválida".format(text))
+            raise NautaSessionException("No se pudo consultar el tiempo restante ({}): sesión expirada o inválida".format(text))
 
         return text
 
@@ -623,12 +623,15 @@ class NautaClient(object):
                 self.session.dispose()
                 self.session = None
 
-    def logout(self):
+    def logout(self, max_attempts=None):
+        if max_attempts is None:
+            max_attempts = MAX_DISCONNECT_ATTEMPTS
+
         if self.session is None:
             self.load_last_session()
 
         last_error = None
-        for i in range(0, MAX_DISCONNECT_ATTEMPTS):
+        for i in range(0, max_attempts):
             try:
                 NautaProtocol.logout(
                     session=self.session,
@@ -641,7 +644,7 @@ class NautaClient(object):
                 return
             except RequestException as ex:
                 last_error = ex
-                if i < MAX_DISCONNECT_ATTEMPTS - 1:
+                if i < max_attempts - 1:
                     time.sleep(1)
 
         raise NautaLogoutException(

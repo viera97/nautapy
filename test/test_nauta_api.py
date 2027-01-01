@@ -426,8 +426,10 @@ def test_get_user_time_returns_stripped_text(requests_mock):
 
 def test_get_user_time_raises_on_errorop(requests_mock):
     requests_mock.post(QUERY_URL, text="errorop", status_code=200)
-    with pytest.raises(NautaException):
+    with pytest.raises(NautaException) as exc_info:
         NautaProtocol.get_user_time(_make_session(), "pepe@nauta.com.cu")
+    # Subclase específica para distinguir sesión expirada en el servidor de fallos HTTP/red.
+    assert isinstance(exc_info.value, NautaSessionException)
 
 
 def test_get_user_time_raises_on_http_error(requests_mock):
@@ -606,3 +608,18 @@ def test_client_logout_exhausts_retries_and_raises(monkeypatch):
             client.logout()
 
     assert "nauta down" in str(exc_info.value)
+
+
+def test_client_logout_max_attempts_one_does_not_retry(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+    saved = _make_session()
+    saved.save("pepe@nauta.com.cu")
+
+    client = NautaClient(None, None)
+    with patch.object(NautaProtocol, "logout", side_effect=RequestException("red caída")) as m_logout:
+        with pytest.raises(NautaLogoutException):
+            client.logout(max_attempts=1)
+
+    assert m_logout.call_count == 1
+    assert sleeps == []

@@ -4,11 +4,12 @@ __NautaPy__ Python API para el portal cautivo [Nauta](https://secure.etecsa.net:
 
 Este repositorio es un fork mantenido de [`atscub/nautapy`](https://github.com/atscub/nautapy) con correcciones de persistencia de sesión, seguridad, empaquetado y manejo de errores.
 
-Versión: 0.2.2
+Versión: 0.2.3
 
 ### Correcciones destacadas respecto a upstream
 
-- **Mensaje de error al fallar el login (issue upstream #1)**: cuando la contraseña es incorrecta (o falla el login por saldo, cuenta ya conectada, intentos excesivos, etc.), se muestra el motivo exacto devuelto por el portal. Se buscan los `alert(...)` en toda la página (no solo en el último `<script>`, que hacía que upstream imprimiera `Falló el inicio de sesión: None`), con comillas simples o dobles, y se soportan variantes `toastr.error(...)` y bloques `.msg_error`. Si el portal no devuelve un motivo legible, se informa explícitamente `contraseña incorrecta o credenciales inválidas` (nunca `None`). Un login fallido tampoco deja archivo de sesión activa.
+- **Detener servicio cuando se agota el saldo/tiempo (issue 12 de upstream)**: durante `nauta up` en primer plano se consulta periódicamente (cada 10 s) el tiempo restante real en el portal (`getLeftTime`). Si llega a `00:00:00` o el portal confirma repetidamente que la sesión expiró (`errorop`), la CLI cierra la sesión y termina con código `0` en lugar de quedarse ejecutándose indefinidamente. Los errores transitorios de red o HTTP al consultar el saldo no cortan la conexión (tal como recomendó el autor en la issue). Al agotarse el tiempo se hace un único intento de logout y se limpian los archivos de sesión locales aunque la red ya esté cortada, evitando sesiones fantasma. También se muestra el tiempo restante estimado en la línea de estado en vivo.
+- **Mensaje de error al fallar el login (issue 1 de upstream)**: cuando la contraseña es incorrecta (o falla el login por saldo, cuenta ya conectada, intentos excesivos, etc.), se muestra el motivo exacto devuelto por el portal. Se buscan los `alert(...)` en toda la página (no solo en el último `<script>`, que hacía que upstream imprimiera `Falló el inicio de sesión: None`), con comillas simples o dobles, y se soportan variantes `toastr.error(...)` y bloques `.msg_error`. Si el portal no devuelve un motivo legible, se informa explícitamente `contraseña incorrecta o credenciales inválidas` (nunca `None`). Un login fallido tampoco deja archivo de sesión activa.
 - Persistencia correcta de sesión y cookies en archivos separados, timeouts HTTP y `run-connected` sin shell.
 
 ![Screenshot](screenshots/console-screenshot.png?raw=true)

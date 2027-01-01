@@ -6,7 +6,12 @@ import pytest
 from requests import RequestException
 
 from nautapy import cli, nauta_api
-from nautapy.exceptions import NautaException, NautaLoginException
+from nautapy.exceptions import (
+    NautaException,
+    NautaLoginException,
+    NautaLogoutException,
+    NautaSessionException,
+)
 from nautapy.nauta_api import (
     CHECK_PAGE,
     LOGIN_URL,
@@ -269,3 +274,263 @@ def test_issue1_cli_up_wrong_password_shows_error_and_leaves_no_session(
     assert "[Sesión iniciada]" not in captured.out
     assert SessionObject.is_logged_in() is False
     assert not os.path.exists(nauta_api.NAUTA_SESSION_FILE)
+
+
+# ---------------------------------------------------------------------------
+# Issue 12 de upstream: detener el servicio cuando se acaba el saldo/tiempo
+# ---------------------------------------------------------------------------
+
+def _install_fake_up_client(monkeypatch, remaining_values, logout_fails=False, max_ticks=50, monotonic_values=None):
+    state = {"instances": [], "ticks": 0}
+    values = list(remaining_values)
+    clock = list(monotonic_values or [])
+
+    class FakeClient:
+        def __init__(self, user, password, timeout=10):
+            self.user = user
+            self.password = password
+            self.timeout = timeout
+            self.session = None
+            self.remaining_queries = 0
+            self.logout_max_attempts = []
+            state["instances"].append(self)
+
+        @property
+        def is_logged_in(self):
+            return SessionObject.is_logged_in()
+
+        def login(self):
+            s = SessionObject(
+                login_action="a", csrfhw="c", wlanuserip="10.0.0.1",
+                attribute_uuid="U", username=self.user,
+            )
+            s.save(self.user)
+            self.session = s
+            return self
+
+        @property
+        def remaining_time(self):
+            self.remaining_queries += 1
+            value = values.pop(0) if len(values) > 1 else (values[0] if values else "01:00:00")
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def logout(self, max_attempts=None):
+            self.logout_max_attempts.append(max_attempts)
+            if logout_fails:
+                raise NautaLogoutException("simulado: portal inaccesible al hacer logout")
+            if self.session is not None:
+                self.session.dispose()
+            self.session = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            if SessionObject.is_logged_in():
+                self.logout()
+            else:
+                self.session = None
+            return False
+
+    def fake_sleep(seconds):
+        state["ticks"] += 1
+        if state["ticks"] > max_ticks:
+            raise AssertionError("up() no se detuvo dentro del límite esperado de iteraciones")
+
+    def fake_monotonic():
+        if clock:
+            return clock.pop(0)
+        return 100.0
+
+    monkeypatch.setattr(cli, "NautaClient", FakeClient)
+    monkeypatch.setattr(cli, "REMAINING_TIME_CHECK_INTERVAL", 0)
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+    if monotonic_values is not None:
+        monkeypatch.setattr(cli.time, "monotonic", fake_monotonic)
+    return state
+
+
+def test_issue12_up_stops_when_remaining_time_reaches_zero(monkeypatch, capsys):
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    state = _install_fake_up_client(
+        monkeypatch, ["00:00:05", "00:00:03", "00:00:01", "00:00:00"]
+    )
+
+    rc = cli.main(["up", "pepe"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Se agotó el saldo/tiempo disponible de la cuenta." in out
+    assert "Tiempo restante: 00:00:03" in out  # muestra saldo restante en vivo
+    assert "Sesión cerrada con éxito." in out
+    assert state["ticks"] == 2  # se detuvo en la 3.ª consulta del bucle
+    instance = state["instances"][0]
+    assert instance.logout_max_attempts == [1]  # un solo intento de logout, sin doble logout
+    assert SessionObject.is_logged_in() is False
+
+
+def test_issue12_up_continues_on_network_and_format_errors_when_checking_time(monkeypatch, capsys):
+    """Requisito explícito del comentario de atscub: errores de red al pedir remaining_time no cortan."""
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    state = _install_fake_up_client(
+        monkeypatch,
+        [
+            "00:00:30",
+            RequestException("read timed out"),
+            RequestException("connection reset"),
+            NautaException("Fallo al obtener el tiempo restante: 500 - Internal Server Error"),
+            "respuesta-basura-sin-formato",
+            "00:00:00",
+        ],
+    )
+
+    rc = cli.main(["up", "pepe"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Se agotó el saldo/tiempo disponible de la cuenta." in out
+    assert state["ticks"] == 4  # sobrevivió a las 4 consultas con error y paró en la 5.ª
+    assert SessionObject.is_logged_in() is False
+
+
+def test_issue12_up_ignores_isolated_errorop_errors(monkeypatch, capsys):
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    err = NautaSessionException("No se pudo consultar el tiempo restante (errorop): sesión expirada o inválida")
+    state = _install_fake_up_client(
+        monkeypatch, ["00:00:30", err, err, "00:00:00"]
+    )
+
+    rc = cli.main(["up", "pepe"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Se agotó el saldo/tiempo disponible de la cuenta." in out
+    assert "La sesión expiró o fue cerrada por el portal" not in out
+    assert state["ticks"] == 2
+
+
+def test_issue12_up_stops_after_persistent_errorop_session_expiry(monkeypatch, capsys):
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    err = NautaSessionException("No se pudo consultar el tiempo restante (errorop): sesión expirada o inválida")
+    state = _install_fake_up_client(
+        monkeypatch, ["00:00:30", err, err, err]
+    )
+
+    rc = cli.main(["up", "pepe"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "La sesión expiró o fue cerrada por el portal" in out
+    assert state["ticks"] == cli.MAX_SESSION_QUERY_ERRORS - 1
+    assert state["instances"][0].logout_max_attempts == [1]
+    assert SessionObject.is_logged_in() is False
+
+
+def test_issue12_up_cleans_local_session_when_logout_fails_after_balance_exhaustion(monkeypatch, capsys):
+    """Si ETECSA ya cortó la red al acabar el saldo, no falla con rc=1 ni deja sesión fantasma."""
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    state = _install_fake_up_client(
+        monkeypatch, ["00:00:05", "00:00:00"], logout_fails=True
+    )
+
+    rc = cli.main(["up", "pepe"])
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Se agotó el saldo/tiempo disponible de la cuenta." in captured.out
+    assert "Sesión cerrada con éxito." in captured.out
+    assert "nauta down" not in captured.err
+    assert state["instances"][0].logout_max_attempts == [1]
+    assert SessionObject.is_logged_in() is False
+    assert not os.path.exists(nauta_api.NAUTA_SESSION_FILE)
+
+
+def test_issue12_up_session_time_limit_uses_normal_logout_path(monkeypatch, capsys):
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    state = _install_fake_up_client(
+        monkeypatch,
+        ["01:00:00"],
+        monotonic_values=[100.0, 100.5, 101.2, 102.0],
+    )
+    # Sin consultas periódicas para probar aisladamente el cierre por --session-time.
+    monkeypatch.setattr(cli, "REMAINING_TIME_CHECK_INTERVAL", 9999)
+
+    rc = cli.main(["up", "--session-time", "2", "pepe"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Se agotó el saldo/tiempo disponible de la cuenta." not in out
+    assert "Sesión cerrada con éxito." in out
+    # Salida normal por --session-time: pasa por __exit__ con logout estándar (max_attempts=None).
+    assert state["instances"][0].logout_max_attempts == [None]
+    assert SessionObject.is_logged_in() is False
+
+
+def _mock_real_client_portal(monkeypatch, get_user_time_effects, logout_effect=None):
+    times = list(get_user_time_effects)
+    logout_calls = []
+
+    def fake_create_session(cls, timeout=10):
+        return SessionObject(
+            login_action="https://secure.etecsa.net:8443//LoginServlet",
+            csrfhw="CSRF123", wlanuserip="10.0.0.2",
+        )
+
+    def fake_login(cls, session, username, password, timeout=10):
+        return "UUID123"
+
+    def fake_get_user_time(cls, session, username, timeout=10):
+        value = times.pop(0) if len(times) > 1 else times[0]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def fake_logout(cls, session, username, timeout=10):
+        logout_calls.append(username)
+        if isinstance(logout_effect, Exception):
+            raise logout_effect
+        return None
+
+    monkeypatch.setattr(NautaProtocol, "create_session", classmethod(fake_create_session))
+    monkeypatch.setattr(NautaProtocol, "login", classmethod(fake_login))
+    monkeypatch.setattr(NautaProtocol, "get_user_time", classmethod(fake_get_user_time))
+    monkeypatch.setattr(NautaProtocol, "logout", classmethod(fake_logout))
+    monkeypatch.setattr(cli, "REMAINING_TIME_CHECK_INTERVAL", 0)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    return logout_calls
+
+
+def test_issue12_real_nauta_client_stops_and_logs_out_once_on_zero_balance(monkeypatch, capsys):
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    logout_calls = _mock_real_client_portal(
+        monkeypatch, ["00:00:05", "00:00:00"], logout_effect=None
+    )
+
+    rc = cli.main(["up", "pepe"])
+
+    assert rc == 0
+    assert "Se agotó el saldo/tiempo disponible de la cuenta." in capsys.readouterr().out
+    # Una única llamada al LogoutServlet real (no la repite __exit__ al salir del with).
+    assert logout_calls == ["pepe@nauta.com.cu"]
+    assert SessionObject.is_logged_in() is False
+
+
+def test_issue12_real_nauta_client_survives_network_cut_on_logout_after_saldo_exhaustion(monkeypatch, capsys):
+    cli.main(["users", "add", "pepe@nauta.com.cu", "pass"])
+    logout_calls = _mock_real_client_portal(
+        monkeypatch,
+        ["00:00:05", "00:00:00"],
+        logout_effect=RequestException("la red ya está cortada"),
+    )
+    sleeps = []
+    monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+
+    rc = cli.main(["up", "pepe"])
+
+    assert rc == 0
+    assert "Sesión cerrada con éxito." in capsys.readouterr().out
+    assert len(logout_calls) == 1  # un solo intento (no 10 reintentos con sleeps)
+    assert sleeps == []
+    assert SessionObject.is_logged_in() is False

@@ -20,6 +20,11 @@ from nautapy import appdata_path
 USERS_DB = os.path.join(appdata_path, "users.db")
 PASSWORD_ENV_VAR = "NAUTA_PASSWORD"
 
+# Intervalo (en segundos) entre consultas de saldo/tiempo restante al portal durante 'up'.
+REMAINING_TIME_CHECK_INTERVAL = 10
+# Respuestas "errorop" seguidas necesarias antes de dar por cerrada la sesión en el servidor.
+MAX_SESSION_QUERY_ERRORS = 3
+
 
 def users_db_connect():
     conn = sqlite3.connect(USERS_DB)
@@ -245,14 +250,53 @@ def up(args):
             )
         )
 
+        stop_reason = None
+        remaining_at_check = None
+        last_time_check = login_time
+        session_error_count = 0
+
         try:
             while True:
                 if not client.is_logged_in:
                     break
 
-                elapsed = int(time.monotonic() - login_time)
+                now = time.monotonic()
+                elapsed = int(now - login_time)
+
+                # Comprobar periódicamente el saldo/tiempo real en el portal (issue 12 de upstream).
+                if now - last_time_check >= REMAINING_TIME_CHECK_INTERVAL:
+                    last_time_check = now
+                    try:
+                        remaining_seconds = utils.strtime2seconds(client.remaining_time)
+                    except RequestException:
+                        # Fallo de red al consultar: transitorio, NO cortar la conexión.
+                        pass
+                    except NautaSessionException:
+                        # El portal respondió "errorop": la sesión puede haber expirado
+                        # en el servidor (típico al agotarse el saldo). Pedimos varias
+                        # confirmaciones seguidas para no cortar por un fallo puntual.
+                        session_error_count += 1
+                        if session_error_count >= MAX_SESSION_QUERY_ERRORS:
+                            stop_reason = (
+                                "La sesión expiró o fue cerrada por el portal "
+                                "(posible agotamiento de saldo)."
+                            )
+                            break
+                    except NautaException:
+                        # HTTP 500, respuesta vacía o formato inesperado: transitorio.
+                        session_error_count = 0
+                    else:
+                        session_error_count = 0
+                        remaining_at_check = remaining_seconds
+                        if remaining_seconds <= 0:
+                            stop_reason = "Se agotó el saldo/tiempo disponible de la cuenta."
+                            break
 
                 line = "\rTiempo de conexión: {}".format(utils.seconds2strtime(elapsed))
+
+                if remaining_at_check is not None:
+                    estimated = max(0, int(remaining_at_check - (now - last_time_check)))
+                    line += " | Tiempo restante: {}".format(utils.seconds2strtime(estimated))
 
                 if args.session_time is not None:
                     if elapsed >= args.session_time:
@@ -268,9 +312,31 @@ def up(args):
             pass
         finally:
             print("\n\nCerrando sesión ...")
-            print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
+            if stop_reason:
+                print(stop_reason)
+                _close_session_after_expiry(client)
+            else:
+                print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
 
     print("Sesión cerrada con éxito.")
+
+
+def _close_session_after_expiry(client):
+    """Cierra la sesión cuando el portal agotó el tiempo o invalidó la sesión.
+
+    En ese momento la conexión ya puede estar cortada en el servidor: hacemos un solo
+    intento de logout y, falle o no, garantizamos limpiar los archivos de sesión local
+    para no dejar una sesión fantasma ni bloquear al usuario reintentando durante minutos.
+    """
+    try:
+        client.logout(max_attempts=1)
+    except (NautaException, RequestException):
+        pass
+    finally:
+        if client.session is not None:
+            client.session.dispose()
+        client.session = None
+        SessionObject().dispose()
 
 
 def down(args):
