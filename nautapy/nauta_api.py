@@ -20,6 +20,8 @@ import json
 import os
 import re
 import time
+import unicodedata
+from html import unescape as html_unescape
 
 import bs4
 import requests
@@ -44,6 +46,44 @@ LOGIN_URL = "https://secure.etecsa.net:8443"
 LOGOUT_URL = "https://secure.etecsa.net:8443/LogoutServlet"
 QUERY_URL = "https://secure.etecsa.net:8443/EtecsaQueryServlet"
 
+# Mensajes reales que devuelve el portal cautivo ETECSA cuando falla el login.
+# Ojo: el mensaje típico de cuentas nacionales no contiene la palabra "incorrecta".
+KNOWN_LOGIN_ERRORS = (
+    "Entre el nombre de usuario y contraseña correctos.",
+    "El nombre de usuario o contraseña son incorrectos.",
+    "Usuario desconocido o contraseña incorrecta",
+    "No se pudo autorizar al usuario.",
+    "Su tarjeta no tiene saldo disponible.",
+    "El usuario ya está conectado.",
+    "Su estado de cuenta es anormal.",
+    "Usted ha realizado muchos intentos. Por favor intente más tarde.",
+    "El sistema está ocupado. Inténtelo de nuevo más tarde.",
+)
+
+# Alertas placeholder del JavaScript del portal que no explican el fallo al usuario.
+_IGNORED_ALERT_TEXTS = frozenset({"alert window error", "???", "request error"})
+
+# Palabras clave (sin tildes, en minúsculas) para priorizar alertas de error sobre otras.
+_STRONG_LOGIN_ERROR_KEYWORDS = (
+    "contrasen", "incorrect", "autorizar", "saldo", "tarjeta", "muchos intentos",
+    "ya esta conectado", "estado de cuenta", "sistema esta ocupado", "captcha",
+    "no coincide", "anormal", "bloquead", "expirad", "tiempo disponible", "sin tiempo",
+)
+_LOGIN_ERROR_KEYWORDS = (
+    "usuario", "conectad", "cuenta", "verificacion", "sistema", "tiempo",
+    "error", "sesion", "codigo",
+)
+
+_JS_STRING_LITERAL = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+_ALERT_CALL_RE = re.compile(
+    r"(?:window\.)?alert\s*\(\s*(?P<msg>" + _JS_STRING_LITERAL + ")",
+    re.DOTALL,
+)
+_TOASTR_CALL_RE = re.compile(
+    r"\btoastr\.(?:error|warning)\s*\(\s*(?P<msg>" + _JS_STRING_LITERAL + ")",
+    re.DOTALL,
+)
+
 # El estado JSON y las cookies se guardan en archivos separados para no corromperse
 # mutuamente (antes ambos usaban NAUTA_SESSION_FILE).
 NAUTA_SESSION_FILE = os.path.join(appdata_path, "nauta-session.json")
@@ -64,6 +104,69 @@ def _remove_file(path):
         os.remove(path)
     except OSError:
         pass
+
+
+def _fold_text(text):
+    """Minúsculas sin tildes, para comparar mensajes del portal de forma tolerante."""
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def _clean_js_message(token):
+    """Convierte un literal de string JS ('...' o "...") en texto limpio de una línea."""
+    inner = token[1:-1]
+
+    def _replace_escape(match):
+        esc = match.group(1)
+        if esc.startswith("u") and len(esc) == 5:
+            try:
+                return chr(int(esc[1:], 16))
+            except ValueError:
+                return esc
+        if esc.startswith("x") and len(esc) == 3:
+            try:
+                return chr(int(esc[1:], 16))
+            except ValueError:
+                return esc
+        return {"n": " ", "r": " ", "t": " ", "b": "", "f": ""}.get(esc, esc)
+
+    decoded = re.sub(r"\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", _replace_escape, inner, flags=re.DOTALL)
+    decoded = html_unescape(decoded)
+
+    # Algunos portales incrustan HTML dentro del mensaje (p. ej. listas <ul><li>).
+    if "<" in decoded and re.search(r"</?\w+[^>]*>", decoded):
+        soup = bs4.BeautifulSoup(decoded, "html.parser")
+        sub_messages = [
+            " ".join(li.get_text(" ", strip=True).split())
+            for li in soup.select("li.sub-message")
+            if li.get_text(strip=True)
+        ]
+        if sub_messages:
+            decoded = "; ".join(sub_messages)
+        else:
+            msg_error = soup.select_one("li.msg_error, .msg_error")
+            decoded = (msg_error or soup).get_text(" ", strip=True)
+
+    return " ".join(decoded.split())
+
+
+def _response_text(response):
+    """Devuelve el texto de la respuesta evitando mojibake con acentos/ñ.
+
+    `requests` asume ISO-8859-1 cuando la cabecera Content-Type no declara charset,
+    pero el portal Nauta sirve HTML en UTF-8 (meta charset=UTF-8).
+    """
+    content = response.content
+    if not content:
+        return response.text or ""
+
+    encoding = (response.encoding or "").lower()
+    if not encoding or encoding in ("iso-8859-1", "latin-1", "ascii"):
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            return content.decode(response.apparent_encoding or "utf-8", errors="replace")
+    return response.text
 
 
 class SessionObject(object):
@@ -242,42 +345,103 @@ class NautaProtocol(object):
             timeout=timeout
         )
 
+        response_body = _response_text(r)
+
         if not r.ok:
-            raise NautaLoginException(
-                "Falló el inicio de sesión: {} - {}".format(
-                    r.status_code,
-                    r.reason
-                )
-            )
+            reason = cls._extract_error_reason(response_body)
+            detail = reason or "{} - {}".format(r.status_code, r.reason)
+            raise NautaLoginException("Falló el inicio de sesión: {}".format(detail))
 
         if "online.do" not in r.url:
-            reason = cls._extract_error_reason(r.text)
+            reason = cls._extract_error_reason(response_body)
             raise NautaLoginException(
                 "Falló el inicio de sesión: {}".format(
-                    reason or "credenciales inválidas o respuesta inesperada del portal"
+                    reason
+                    or "contraseña incorrecta o credenciales inválidas "
+                    "(el portal no especificó el motivo)"
                 )
             )
 
-        m = re.search(r'ATTRIBUTE_UUID=([A-Za-z0-9]+)(?:&|$)', r.text)
+        m = re.search(r'ATTRIBUTE_UUID=([A-Za-z0-9]+)(?:&|$)', response_body)
         if not m:
+            reason = cls._extract_error_reason(response_body)
             raise NautaLoginException(
-                "Falló el inicio de sesión: no se encontró ATTRIBUTE_UUID en la respuesta del portal"
+                "Falló el inicio de sesión: {}".format(
+                    reason or "no se encontró ATTRIBUTE_UUID en la respuesta del portal"
+                )
             )
 
         return m.group(1)
 
     @classmethod
     def _extract_error_reason(cls, html):
+        """Extrae el motivo de error de login que devuelve el portal.
+
+        Prioriza mensajes conocidos de ETECSA y alertas relacionadas con credenciales
+        o estado de cuenta, ignorando placeholders como "???" o "alert window error".
+        """
+        if not html:
+            return None
+
         soup = bs4.BeautifulSoup(html, "html.parser")
-        ignored = ("alert window error", "???", "request error")
-        reasons = []
-        for script in soup.find_all("script"):
-            text = script.get_text() or ""
-            for match in re.finditer(r'alert\(\s*["\']([^"\']+)["\']\s*\)', text):
-                candidate = match.group(1).strip()
-                if candidate and not any(token in candidate.lower() for token in ignored):
-                    reasons.append(candidate)
-        return reasons[-1] if reasons else None
+        script_texts = [script.get_text() or "" for script in soup.find_all("script")]
+
+        def _pick_reason(regex, texts):
+            candidates = []
+            for text in texts:
+                for match in regex.finditer(text):
+                    cleaned = _clean_js_message(match.group("msg"))
+                    folded = _fold_text(cleaned).strip(" .:;")
+                    if not cleaned or folded in _IGNORED_ALERT_TEXTS:
+                        continue
+                    candidates.append(cleaned)
+
+            if not candidates:
+                return None
+
+            # El portal suele inyectar el <script> de error al inicio (en <head>) y
+            # los scripts estáticos de validación quedan después (en <body>).
+            folded_known = [_fold_text(known) for known in KNOWN_LOGIN_ERRORS]
+            tiers = (
+                lambda folded: any(known in folded for known in folded_known),
+                lambda folded: any(k in folded for k in _STRONG_LOGIN_ERROR_KEYWORDS),
+                lambda folded: any(k in folded for k in _LOGIN_ERROR_KEYWORDS),
+            )
+            for tier_matches in tiers:
+                for candidate in candidates:
+                    if tier_matches(_fold_text(candidate)):
+                        return candidate
+
+            return candidates[0]
+
+        # 1. Llamadas alert(...) dentro de bloques <script> (en cualquier posición, no solo el último).
+        reason = _pick_reason(_ALERT_CALL_RE, script_texts)
+        if reason:
+            return reason
+
+        # 2. En el HTML crudo por si el portal devolvió scripts mal cerrados o fragmentos JS sueltos.
+        reason = _pick_reason(_ALERT_CALL_RE, [html])
+        if reason:
+            return reason
+
+        # 3. Variantes del portal que notifican errores con toastr en lugar de alert().
+        reason = _pick_reason(_TOASTR_CALL_RE, script_texts) or _pick_reason(_TOASTR_CALL_RE, [html])
+        if reason:
+            return reason
+
+        # 4. Mensajes conocidos presentes como texto visible aunque no vayan en alert().
+        visible_text = _fold_text(soup.get_text(" ", strip=True))
+        for known in KNOWN_LOGIN_ERRORS:
+            if _fold_text(known) in visible_text:
+                return known
+
+        # 5. Contenedores HTML de error habituales (por ejemplo li.msg_error).
+        for element in soup.select("li.msg_error, .msg_error, .sub-message"):
+            text = " ".join(element.get_text(" ", strip=True).split())
+            if text:
+                return text
+
+        return None
 
     @classmethod
     def logout(cls, session, username, timeout=DEFAULT_TIMEOUT):

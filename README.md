@@ -4,6 +4,13 @@ __NautaPy__ Python API para el portal cautivo [Nauta](https://secure.etecsa.net:
 
 Este repositorio es un fork mantenido de [`atscub/nautapy`](https://github.com/atscub/nautapy) con correcciones de persistencia de sesión, seguridad, empaquetado y manejo de errores.
 
+Versión: 0.2.2
+
+### Correcciones destacadas respecto a upstream
+
+- **Mensaje de error al fallar el login (issue upstream #1)**: cuando la contraseña es incorrecta (o falla el login por saldo, cuenta ya conectada, intentos excesivos, etc.), se muestra el motivo exacto devuelto por el portal. Se buscan los `alert(...)` en toda la página (no solo en el último `<script>`, que hacía que upstream imprimiera `Falló el inicio de sesión: None`), con comillas simples o dobles, y se soportan variantes `toastr.error(...)` y bloques `.msg_error`. Si el portal no devuelve un motivo legible, se informa explícitamente `contraseña incorrecta o credenciales inválidas` (nunca `None`). Un login fallido tampoco deja archivo de sesión activa.
+- Persistencia correcta de sesión y cookies en archivos separados, timeouts HTTP y `run-connected` sin shell.
+
 ![Screenshot](screenshots/console-screenshot.png?raw=true)
 
 ## Requisitos

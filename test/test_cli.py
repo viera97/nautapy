@@ -1,3 +1,4 @@
+import os
 import subprocess
 from unittest.mock import patch
 
@@ -6,7 +7,19 @@ from requests import RequestException
 
 from nautapy import cli, nauta_api
 from nautapy.exceptions import NautaException, NautaLoginException
-from nautapy.nauta_api import NautaClient, NautaProtocol, SessionObject
+from nautapy.nauta_api import (
+    CHECK_PAGE,
+    LOGIN_URL,
+    NautaClient,
+    NautaProtocol,
+    SessionObject,
+)
+
+
+def _read_asset(name):
+    path = os.path.join(os.path.dirname(__file__), "assets", name)
+    with open(path, encoding="utf-8") as fp:
+        return fp.read()
 
 
 def test_main_without_subcommand_prints_help_and_fails(capsys):
@@ -202,3 +215,57 @@ def test_down_cleans_corrupt_session_file(capsys):
     assert rc == 0
     assert SessionObject.is_logged_in() is False
     assert "corrupto" in capsys.readouterr().out
+
+
+def _mock_full_login_flow(requests_mock, login_response_html, status_code=200):
+    # is_connected() consulta CHECK_PAGE: contenido con secure.etecsa.net => offline (portal cautivo).
+    requests_mock.get(CHECK_PAGE, content=b"<html>secure.etecsa.net</html>", status_code=200)
+    requests_mock.get(LOGIN_URL, text=_read_asset("landing.html"), status_code=200)
+    requests_mock.post(LOGIN_URL, text=_read_asset("login_page.html"), status_code=200)
+    # El action del formulario en login_page.html es ...:8443//LoginServlet (doble slash intencional).
+    requests_mock.post(
+        "https://secure.etecsa.net:8443//LoginServlet",
+        text=login_response_html,
+        status_code=status_code,
+    )
+
+
+@pytest.mark.parametrize("login_html,expected_reason", [
+    (
+        '<html><head><script>alert("Entre el nombre de usuario y contraseña correctos.");</script></head>'
+        "<body><script>alert(JSLocale.username_null)</script></body></html>",
+        "Entre el nombre de usuario y contraseña correctos.",
+    ),
+    (
+        '<html><body><script>alert("El nombre de usuario o contraseña son incorrectos.")</script></body></html>',
+        "El nombre de usuario o contraseña son incorrectos.",
+    ),
+    (
+        '<script>toastr.error(\'<ul><li class="msg_error">Usuario desconocido o contraseña incorrecta</li></ul>\');</script>',
+        "Usuario desconocido o contraseña incorrecta",
+    ),
+    (
+        "<html><body>Página de login sin mensaje legible</body></html>",
+        "contraseña incorrecta",
+    ),
+])
+@pytest.mark.parametrize("batch", [False, True])
+def test_issue1_cli_up_wrong_password_shows_error_and_leaves_no_session(
+    requests_mock, capsys, login_html, expected_reason, batch
+):
+    _mock_full_login_flow(requests_mock, login_html)
+
+    assert cli.main(["users", "add", "pepe@nauta.com.cu", "wrongpass"]) == 0
+    capsys.readouterr()
+
+    argv = ["up", "pepe"] + (["--batch"] if batch else [])
+    rc = cli.main(argv)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Falló el inicio de sesión:" in captured.err
+    assert expected_reason.lower() in captured.err.lower()
+    assert "None" not in captured.err
+    assert "[Sesión iniciada]" not in captured.out
+    assert SessionObject.is_logged_in() is False
+    assert not os.path.exists(nauta_api.NAUTA_SESSION_FILE)
