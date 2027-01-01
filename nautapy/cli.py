@@ -1,26 +1,33 @@
 import argparse
 import os
+import sqlite3
+import subprocess
 import sys
 import time
-import sqlite3
 from getpass import getpass
+
+from base64 import b85encode, b85decode
 
 from requests import RequestException
 
-from nautapy.exceptions import NautaException
-from nautapy.nauta_api import NautaClient, NautaProtocol
+from nautapy.exceptions import NautaException, NautaSessionException
+from nautapy.nauta_api import NautaClient, NautaProtocol, SessionObject
 from nautapy import utils
 from nautapy.__about__ import __cli__ as prog_name, __version__ as version
 from nautapy import appdata_path
 
-from base64 import b85encode, b85decode
-
 
 USERS_DB = os.path.join(appdata_path, "users.db")
+PASSWORD_ENV_VAR = "NAUTA_PASSWORD"
 
 
 def users_db_connect():
     conn = sqlite3.connect(USERS_DB)
+    try:
+        os.chmod(USERS_DB, 0o600)
+    except OSError:
+        pass
+
     cursor = conn.cursor()
     cursor.execute("CREATE TABLE IF NOT EXISTS users (user TEXT, password TEXT)")
     cursor.execute("CREATE TABLE IF NOT EXISTS default_user (user TEXT)")
@@ -29,173 +36,257 @@ def users_db_connect():
     return cursor, conn
 
 
+def _escape_like(value):
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _resolve_user_row(cursor, user):
+    """Busca usuario exacto o, si no existe, coincidencia única por prefijo."""
+    cursor.execute("SELECT user, password FROM users WHERE user = ?", (user,))
+    exact = cursor.fetchone()
+    if exact:
+        return exact
+
+    cursor.execute(
+        "SELECT user, password FROM users WHERE user LIKE ? ESCAPE '\\' ORDER BY user",
+        (_escape_like(user) + '%',)
+    )
+    matches = cursor.fetchall()
+    if len(matches) > 1:
+        candidates = ", ".join(rec[0] for rec in matches)
+        raise NautaException(
+            "El usuario '{}' coincide con varios usuarios: {}".format(user, candidates)
+        )
+    if matches:
+        return matches[0]
+    return None
+
+
 def _get_default_user():
-    cursor, _ = users_db_connect()
+    cursor, connection = users_db_connect()
+    try:
+        # Search for explicit default value
+        cursor.execute("SELECT user FROM default_user LIMIT 1")
+        rec = cursor.fetchone()
+        if rec and rec[0]:
+            return rec[0]
 
-    # Search for explicit default value
-    cursor.execute("SELECT user FROM default_user LIMIT 1")
-    rec = cursor.fetchone()
-    if rec:
-        return rec[0]
-
-    # If no explicit value exists, find the first user
-    cursor.execute("SELECT * FROM users LIMIT 1")
-
-    rec = cursor.fetchone()
-    if rec:
-        return rec[0]
+        # If no explicit value exists, find the first user added
+        cursor.execute("SELECT user FROM users ORDER BY rowid LIMIT 1")
+        rec = cursor.fetchone()
+        if rec:
+            return rec[0]
+        return None
+    finally:
+        connection.close()
 
 
 def _find_credentials(user, default_password=None):
-    cursor, _ = users_db_connect()
-    cursor.execute("SELECT * FROM users WHERE user LIKE ?", (user + '%',))
-
-    rec = cursor.fetchone()
-    if rec:
-        return rec[0], b85decode(rec[1]).decode('utf-8')
-    else:
+    cursor, connection = users_db_connect()
+    try:
+        rec = _resolve_user_row(cursor, user)
+        if rec:
+            return rec[0], b85decode(rec[1]).decode('utf-8')
         return user, default_password
+    finally:
+        connection.close()
+
+
+def _ask_password(prompt):
+    try:
+        password = getpass(prompt)
+    except EOFError as ex:
+        raise NautaException(
+            "No se pudo leer la contraseña en modo interactivo. "
+            "Use la variable de entorno {} o pásala como argumento.".format(PASSWORD_ENV_VAR)
+        ) from ex
+    if not password:
+        raise NautaException("La contraseña no puede estar vacía")
+    return password
 
 
 def add_user(args):
-    password = args.password or getpass("Contraseña para {}: ".format(args.user))
+    password = args.password or _ask_password("Contraseña para {}: ".format(args.user))
 
     cursor, connection = users_db_connect()
-    cursor.execute("INSERT INTO users VALUES (?, ?)", (args.user, b85encode(password.encode('utf-8'))))
-    connection.commit()
+    try:
+        cursor.execute("SELECT 1 FROM users WHERE user = ?", (args.user,))
+        if cursor.fetchone():
+            raise NautaException(
+                "El usuario '{}' ya existe. Use '{} users set-password' para cambiar su contraseña".format(
+                    args.user, prog_name
+                )
+            )
+
+        cursor.execute("INSERT INTO users VALUES (?, ?)", (args.user, b85encode(password.encode('utf-8'))))
+        connection.commit()
+    finally:
+        connection.close()
 
     print("Usuario guardado: {}".format(args.user))
 
 
 def set_default_user(args):
     cursor, connection = users_db_connect()
-    cursor.execute("SELECT count(user) FROM default_user")
-    res = cursor.fetchone()
+    try:
+        rec = _resolve_user_row(cursor, args.user)
+        if not rec:
+            raise NautaException(
+                "El usuario '{}' no está guardado. Agréguelo primero con '{} users add'".format(
+                    args.user, prog_name
+                )
+            )
 
-    if res[0]:
-        cursor.execute("UPDATE default_user SET user=?", (args.user,))
-    else:
-        cursor.execute("INSERT INTO default_user VALUES (?)", (args.user,))
+        canonical_user = rec[0]
+        cursor.execute("SELECT count(user) FROM default_user")
+        res = cursor.fetchone()
 
-    connection.commit()
+        if res[0]:
+            cursor.execute("UPDATE default_user SET user=?", (canonical_user,))
+        else:
+            cursor.execute("INSERT INTO default_user VALUES (?)", (canonical_user,))
 
-    print("Usuario predeterminado: {}".format(args.user))
+        connection.commit()
+    finally:
+        connection.close()
+
+    print("Usuario predeterminado: {}".format(canonical_user))
 
 
 def remove_user(args):
     cursor, connection = users_db_connect()
-    cursor.execute("DELETE FROM users WHERE user=?", (args.user,))
-    connection.commit()
+    try:
+        cursor.execute("DELETE FROM users WHERE user=?", (args.user,))
+        removed = cursor.rowcount
+        cursor.execute("DELETE FROM default_user WHERE user=?", (args.user,))
+        connection.commit()
+    finally:
+        connection.close()
+
+    if not removed:
+        raise NautaException("El usuario '{}' no existe en la base de datos".format(args.user))
 
     print("Usuario eliminado: {}".format(args.user))
 
 
 def set_password(args):
-    password = args.password or getpass("Contraseña para {}: ".format(args.user))
+    password = args.password or _ask_password("Contraseña para {}: ".format(args.user))
 
     cursor, connection = users_db_connect()
-    cursor.execute("UPDATE users SET password=? WHERE user=?", (b85encode(password.encode('utf-8')), args.user))
+    try:
+        cursor.execute("UPDATE users SET password=? WHERE user=?", (b85encode(password.encode('utf-8')), args.user))
+        updated = cursor.rowcount
+        connection.commit()
+    finally:
+        connection.close()
 
-    connection.commit()
+    if not updated:
+        raise NautaException(
+            "El usuario '{}' no existe. Agréguelo con '{} users add'".format(args.user, prog_name)
+        )
 
     print("Contraseña actualizada: {}".format(args.user))
 
 
 def list_users(args):
-    cursor, _ = users_db_connect()
+    cursor, connection = users_db_connect()
+    try:
+        users = cursor.execute("SELECT user FROM users ORDER BY user").fetchall()
+    finally:
+        connection.close()
 
-    for rec in cursor.execute("SELECT user FROM users"):
+    for rec in users:
         print(rec[0])
 
 
 def _get_credentials(args):
-    user = args.user or _get_default_user()
-    password = args.password or None
+    user = getattr(args, "user", None) or _get_default_user()
 
     if not user:
-        print(
+        raise NautaException(
             "No existe ningún usuario. Debe crear uno. "
-            "Ejecute '{} --help' para más ayuda".format(
-                prog_name
-            ),
-            file=sys.stderr
+            "Ejecute '{} --help' para más ayuda".format(prog_name)
         )
-        sys.exit(1)
 
-    return _find_credentials(user=user, default_password=password)
+    stored_user, stored_password = _find_credentials(user=user)
+    password = (
+        getattr(args, "password", None)
+        or os.environ.get(PASSWORD_ENV_VAR)
+        or stored_password
+    )
+    if not password:
+        password = _ask_password("Contraseña para {}: ".format(stored_user))
+
+    return stored_user, password
 
 
 def up(args):
+    if args.session_time is not None and args.session_time <= 0:
+        raise NautaException("--session-time debe ser un entero positivo (en segundos)")
+
     user, password = _get_credentials(args)
     client = NautaClient(user=user, password=password)
 
-    print(
-        "Conectando usuario: {}".format(
-            client.user,
-        )
-    )
+    print("Conectando usuario: {}".format(client.user), flush=True)
 
     if args.batch:
         client.login()
         print("[Sesión iniciada]")
         print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
-    else:
-        with client.login():
-            login_time = int(time.time())
-            print("[Sesión iniciada]")
-            print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
-            print(
-                "Presione Ctrl+C para desconectarse, o ejecute '{} down' desde otro terminal".format(
-                    prog_name
-                )
+        return
+
+    with client.login():
+        login_time = time.monotonic()
+        print("[Sesión iniciada]")
+        print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
+        print(
+            "Presione Ctrl+C para desconectarse, o ejecute '{} down' desde otro terminal".format(
+                prog_name
             )
+        )
 
-            try:
-                while True:
-                    if not client.is_logged_in:
+        try:
+            while True:
+                if not client.is_logged_in:
+                    break
+
+                elapsed = int(time.monotonic() - login_time)
+
+                line = "\rTiempo de conexión: {}".format(utils.seconds2strtime(elapsed))
+
+                if args.session_time is not None:
+                    if elapsed >= args.session_time:
+                        print(line, end="", flush=True)
                         break
-
-                    elapsed = int(time.time()) - login_time
-
-                    print(
-                        "\rTiempo de conexión: {}".format(
-                            utils.seconds2strtime(elapsed)
-                        ),
-                        end=""
+                    line += " La sesión se cerrará en {}".format(
+                        utils.seconds2strtime(args.session_time - elapsed)
                     )
 
-                    if args.session_time:
-                        if args.session_time < elapsed:
-                            break
+                print(line, end="", flush=True)
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            print("\n\nCerrando sesión ...")
+            print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
 
-                        print(
-                            " La sesión se cerrará en {}".format(
-                                utils.seconds2strtime(args.session_time - elapsed)
-                            ),
-                            end=""
-                        )
-
-                    time.sleep(1)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                print("\n\nCerrando sesión ...")
-                print("Tiempo restante: {}".format(utils.val_or_error(lambda: client.remaining_time)))
-
-
-            
-        print("Sesión cerrada con éxito.")
-        #print("Crédito: {}".format(
-        #    utils.val_or_error(lambda: client.user_credit)
-        #))
+    print("Sesión cerrada con éxito.")
 
 
 def down(args):
     client = NautaClient(user=None, password=None)
 
     if client.is_logged_in:
-        client.load_last_session()
-        client.user = client.session.__dict__.get("username")
+        try:
+            client.load_last_session()
+        except NautaSessionException:
+            # Archivo local corrupto: limpiarlo para no dejar bloqueada la CLI.
+            client.session = None
+            SessionObject().dispose()
+            print("Se eliminó un archivo de sesión local corrupto (no había sesión válida que cerrar).")
+            return
+
+        client.user = client.session.username
         client.logout()
         print("Sesión cerrada con éxito")
     else:
@@ -218,73 +309,109 @@ def is_online(args):
     ))
 
 
-def info(args):
-    user, password = _get_credentials(args)
-    client = NautaClient(user, password)
+def _resolve_username(user):
+    cursor, connection = users_db_connect()
+    try:
+        rec = _resolve_user_row(cursor, user)
+        return rec[0] if rec else user
+    finally:
+        connection.close()
 
-    if client.is_logged_in:
+
+def info(args):
+    client = NautaClient(user=None, password=None)
+    has_saved_session = client.is_logged_in
+
+    if has_saved_session:
         client.load_last_session()
 
-    print("Usuario Nauta: {}".format(user))
+    session_username = client.session.username if client.session else None
+
+    if session_username and (
+        not args.user or args.user == session_username or session_username.startswith(args.user)
+    ):
+        effective_user = session_username
+    elif has_saved_session and session_username:
+        if args.user:
+            print(
+                "Aviso: la sesión activa corresponde a {}, no a {}".format(session_username, args.user),
+                file=sys.stderr
+            )
+        effective_user = session_username
+    else:
+        requested_user = args.user or _get_default_user()
+        if not requested_user:
+            raise NautaException(
+                "No existe ningún usuario. Indique un usuario o agréguelo con '{} users add'".format(prog_name)
+            )
+        effective_user = _resolve_username(requested_user)
+
+    client.user = effective_user
+
+    print("Usuario Nauta: {}".format(effective_user))
     print("Tiempo restante: {}".format(
         utils.val_or_error(lambda: client.remaining_time)
     ))
-    #print("Crédito: {}".format(
-    #    utils.val_or_error(lambda: client.user_credit)
-    #))
 
 
 def run_connected(args):
+    cmd = list(args.cmd or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+
+    if not cmd:
+        raise NautaException(
+            "Debe especificar un comando a ejecutar. Ejemplo: {} run-connected -- ls -la".format(prog_name)
+        )
+
+    if NautaProtocol.is_connected():
+        print(
+            "Ya hay una conexión activa a internet; ejecutando con la conexión existente.",
+            file=sys.stderr
+        )
+        completed = subprocess.run(cmd)
+        return completed.returncode
+
     user, password = _get_credentials(args)
     client = NautaClient(user, password)
 
-    if not NautaProtocol.is_connected():
-        with client.login():
-            os.system(" ".join(args.cmd))
-    elif args.reuse_connection:
-        os.system(" ".join(args.cmd))
-        if not client.is_logged_in:
-            print("No hay ninguna sesión activa")
-            return
-        client.load_last_session()
-        client.user = client.session.__dict__.get("username")
-        client.logout()
-        print("Sesión cerrada con éxito")
-    else:
-        print("ya hay una conexión activa a internet, si aún así desea usar -run-connected agregue el flag --reuse-connection")
+    with client.login():
+        completed = subprocess.run(cmd)
+
+    return completed.returncode
 
 
 def create_user_subparsers(subparsers):
-    users_parser = subparsers.add_parser("users")
+    users_parser = subparsers.add_parser("users", help="Administrar usuarios guardados")
     user_subparsers = users_parser.add_subparsers()
 
     # Add user
-    user_add_parser = user_subparsers.add_parser("add")
+    user_add_parser = user_subparsers.add_parser("add", help="Agregar un usuario")
     user_add_parser.set_defaults(func=add_user)
     user_add_parser.add_argument("user", help="Usuario Nauta")
-    user_add_parser.add_argument("password", nargs="?", help="Password del usuario Nauta")
+    user_add_parser.add_argument("password", nargs="?", help="Password del usuario Nauta (no recomendado)")
 
     # Set default user
-    user_set_default_parser = user_subparsers.add_parser("set-default")
+    user_set_default_parser = user_subparsers.add_parser("set-default", help="Establecer usuario predeterminado")
     user_set_default_parser.set_defaults(func=set_default_user)
     user_set_default_parser.add_argument("user", help="Usuario Nauta")
 
     # Set user password
-    user_set_password_parser = user_subparsers.add_parser("set-password")
+    user_set_password_parser = user_subparsers.add_parser("set-password", help="Cambiar la contraseña de un usuario")
     user_set_password_parser.set_defaults(func=set_password)
     user_set_password_parser.add_argument("user", help="Usuario Nauta")
-    user_set_password_parser.add_argument("password", nargs="?", help="Password del usuario Nauta")
+    user_set_password_parser.add_argument("password", nargs="?", help="Password del usuario Nauta (no recomendado)")
 
     # Remove user
-    user_remove_parser = user_subparsers.add_parser("remove")
+    user_remove_parser = user_subparsers.add_parser("remove", help="Eliminar un usuario")
     user_remove_parser.set_defaults(func=remove_user)
     user_remove_parser.add_argument("user", help="Usuario Nauta")
 
-    user_list_parser = user_subparsers.add_parser("list")
+    user_list_parser = user_subparsers.add_parser("list", help="Listar usuarios")
     user_list_parser.set_defaults(func=list_users)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(prog=prog_name)
     parser.add_argument("--version", action="version", version="{} v{}".format(prog_name, version))
     parser.add_argument("-d", "--debug", action="store_true", help="show debug info")
@@ -294,51 +421,63 @@ def main():
     # Create user subparsers in another function
     create_user_subparsers(subparsers)
 
-    # loggin parser
-    up_parser = subparsers.add_parser("up")
+    # Login parser
+    up_parser = subparsers.add_parser("up", help="Iniciar sesión en el portal Nauta")
     up_parser.set_defaults(func=up)
     up_parser.add_argument("-t", "--session-time", action="store", default=None, type=int, help="Tiempo de desconexión en segundos")
-    up_parser.add_argument("-b", "--batch", action="store_true", default=False, help="Ejecutar en modo no interactivo")
-    up_parser.add_argument("user", nargs="?", help="Usuario Nauta")
-    up_parser.add_argument("password", nargs="?", help="Password del usuario Nauta")
+    up_parser.add_argument("-b", "--batch", action="store_true", default=False, help="Ejecutar en modo no interactivo (no cierra la sesión al terminar)")
+    up_parser.add_argument("user", nargs="?", help="Usuario Nauta (exacto o prefijo único)")
+    up_parser.add_argument("password", nargs="?", help="Password del usuario Nauta (no recomendado; use {} o prompt)".format(PASSWORD_ENV_VAR))
 
     # Logout parser
-    down_parser = subparsers.add_parser("down")
+    down_parser = subparsers.add_parser("down", help="Cerrar la sesión activa")
     down_parser.set_defaults(func=down)
 
     # Is logged in parser
-    is_logged_in_parser = subparsers.add_parser("is-logged-in")
+    is_logged_in_parser = subparsers.add_parser("is-logged-in", help="Indicar si hay una sesión abierta")
     is_logged_in_parser.set_defaults(func=is_logged_in)
 
     # Is online parser
-    is_online_parser = subparsers.add_parser("is-online")
+    is_online_parser = subparsers.add_parser("is-online", help="Indicar si hay conexión a internet")
     is_online_parser.set_defaults(func=is_online)
 
     # User information parser
-    info_parser = subparsers.add_parser("info")
+    info_parser = subparsers.add_parser("info", help="Consultar información del usuario")
     info_parser.set_defaults(func=info)
     info_parser.add_argument("user", nargs="?", help="Usuario Nauta")
-    info_parser.add_argument("password", nargs="?", help="Password del usuario Nauta")
+    info_parser.add_argument("password", nargs="?", help="Password del usuario Nauta (no recomendado)")
 
     # Run connected parser
-    run_connected_parser = subparsers.add_parser("run-connected")
+    run_connected_parser = subparsers.add_parser("run-connected", help="Ejecutar un comando con conexión")
     run_connected_parser.set_defaults(func=run_connected)
     run_connected_parser.add_argument("-u", "--user", required=False, help="Usuario Nauta")
-    run_connected_parser.add_argument("-p", "--password", required=False, help="Password del usuario Nauta")
-    run_connected_parser.add_argument("-rc", "--reuse-connection", action="store_true", required=False, 
-                                      help="ejecuta el comando incluso si hay una conexión activa, luego cierra "
-                                      "la sesión si es posible")
-    run_connected_parser.add_argument("cmd", nargs=argparse.REMAINDER, help="The command line to run")
+    run_connected_parser.add_argument("-p", "--password", required=False, help="Password del usuario Nauta (no recomendado)")
+    run_connected_parser.add_argument(
+        "-rc", "--reuse-connection", action="store_true", required=False,
+        help="(compatibilidad) Reutilizar la conexión activa si ya hay internet; ya es el comportamiento por defecto"
+    )
+    run_connected_parser.add_argument("cmd", nargs=argparse.REMAINDER, help="Comando y argumentos a ejecutar (puede precederse de --)")
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
     if "func" not in args:
         parser.print_help()
-        sys.exit(1)
+        return 1
 
     try:
-        args.func(args)
+        result = args.func(args)
+        return int(result) if result is not None else 0
     except NautaException as ex:
-        print(ex.args[0], file=sys.stderr)
+        print(str(ex) or ex.__class__.__name__, file=sys.stderr)
+        return 1
     except RequestException:
         print("Hubo un problema en la red, por favor revise su conexión", file=sys.stderr)
-
+        return 1
+    except KeyboardInterrupt:
+        print("\nOperación cancelada por el usuario", file=sys.stderr)
+        return 130

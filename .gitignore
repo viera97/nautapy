@@ -1,10 +1,13 @@
 build/
 dist/
 *.egg-info/
+.pytest_cache/
+.codegraph/
 .idea/
 .vscode/
 temp/
 venv/
+.venv/
 
 __pycache__
 *.pyc

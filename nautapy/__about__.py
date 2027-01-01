@@ -10,10 +10,10 @@ __all__ = [
 
 __name__ = "nautapy"
 __cli__ = "nauta"
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __author__ = "Abraham Toledo Sanchez"
 __email__ = "abrahamtoledo90@gmail.com"
-__url__ = "https://github.com/abrahamtoledo/nautapy"
+__url__ = "https://github.com/atscub/nautapy"
 
 __description__ = "Python API para el portal cautivo Nauta de Cuba + CLI"

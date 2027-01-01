@@ -6,6 +6,10 @@ class NautaFormatException(NautaException):
     pass
 
 
+class NautaSessionException(NautaException):
+    pass
+
+
 class NautaPreLoginException(NautaException):
     pass
 
@@ -16,4 +20,3 @@ class NautaLoginException(NautaException):
 
 class NautaLogoutException(NautaException):
     pass
-

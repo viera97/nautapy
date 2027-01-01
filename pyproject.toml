@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+addopts = '-m "not integration"'
+markers = [
+    "integration: pruebas contra el portal Nauta real (requieren credenciales y NAUTA_RUN_INTEGRATION_TESTS=1)",
+]

@@ -2,95 +2,156 @@
 API for interacting with Nauta Captive Portal
 
 Example:
+    from nautapy.nauta_api import NautaClient
+    from nautapy.exceptions import NautaException
+
     nauta_client = NautaClient("pepe@nauta.com.cu", "pepepass")
     try:
         with nauta_client.login():
             # We are connected
-
-        # We are disconnected now
-    except NautaLoginException as ex:
-        # Handle exception here
-        # Clean session (logout)
-    except NautaLogoutException as ex:
-        # Handle exception here
-        # Clean session (logout)
+            print(nauta_client.remaining_time)
     except NautaException as ex:
-        # Handle exception here
-        # Clean session (logout)
-
+        # Handle error (login, logout or protocol error)
+        print(ex)
 """
 
-import json
-import re
-import os
-import time
 import http.cookiejar as cookielib
+import json
+import os
+import re
+import time
 
 import bs4
 import requests
 from requests import RequestException
 
 from nautapy import appdata_path
-from nautapy.__about__ import __name__ as prog_name
-from nautapy.exceptions import NautaLoginException, NautaLogoutException, NautaException, NautaPreLoginException
+from nautapy.__about__ import __cli__ as prog_name
+from nautapy.exceptions import (
+    NautaException,
+    NautaLoginException,
+    NautaLogoutException,
+    NautaPreLoginException,
+    NautaSessionException,
+)
 
 MAX_DISCONNECT_ATTEMPTS = 10
+DEFAULT_TIMEOUT = 10
 
 CHECK_PAGE = "http://www.cubadebate.cu/"
 LOGIN_DOMAIN = b"secure.etecsa.net"
 LOGIN_URL = "https://secure.etecsa.net:8443"
+LOGOUT_URL = "https://secure.etecsa.net:8443/LogoutServlet"
+QUERY_URL = "https://secure.etecsa.net:8443/EtecsaQueryServlet"
 
-NAUTA_SESSION_FILE = os.path.join(appdata_path, "nauta-session")
+# El estado JSON y las cookies se guardan en archivos separados para no corromperse
+# mutuamente (antes ambos usaban NAUTA_SESSION_FILE).
+NAUTA_SESSION_FILE = os.path.join(appdata_path, "nauta-session.json")
+NAUTA_COOKIE_FILE = os.path.join(appdata_path, "nauta-session.cookies")
+LEGACY_SESSION_FILE = os.path.join(appdata_path, "nauta-session")
+
+
+def _restrict_permissions(path):
+    """Mejor esfuerzo: permisos 0600 para datos sensibles (ignora FS sin chmod)."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 class SessionObject(object):
-    def __init__(self, login_action=None, csrfhw=None, wlanuserip=None, attribute_uuid=None):
+    _METADATA_FIELDS = ("login_action", "csrfhw", "wlanuserip", "attribute_uuid", "username")
+
+    def __init__(self, login_action=None, csrfhw=None, wlanuserip=None, attribute_uuid=None, username=None):
         self.requests_session = self.__class__._create_requests_session()
 
         self.login_action = login_action
         self.csrfhw = csrfhw
         self.wlanuserip = wlanuserip
         self.attribute_uuid = attribute_uuid
+        self.username = username
 
     @classmethod
     def _create_requests_session(cls):
         requests_session = requests.Session()
-        requests_session.cookies = cookielib.MozillaCookieJar(NAUTA_SESSION_FILE)
+        requests_session.cookies = cookielib.MozillaCookieJar(NAUTA_COOKIE_FILE)
         return requests_session
 
     def save(self, username=None):
-        self.requests_session.cookies.save()
+        if username is not None:
+            self.username = username
 
-        data = {**self.__dict__}
-        data.pop("requests_session")
-        data["username"] = username
+        cookies = self.requests_session.cookies
+        if isinstance(cookies, cookielib.FileCookieJar):
+            cookies.filename = NAUTA_COOKIE_FILE
+            try:
+                # Las cookies de sesión no tienen fecha de expiración (discard):
+                # hay que indicar explícitamente que se persistan.
+                cookies.save(ignore_discard=True, ignore_expires=True)
+                _restrict_permissions(NAUTA_COOKIE_FILE)
+            except (cookielib.LoadError, OSError):
+                pass
 
-        with open(NAUTA_SESSION_FILE, "w") as fp:
+        data = {field: getattr(self, field, None) for field in self._METADATA_FIELDS}
+        with open(NAUTA_SESSION_FILE, "w", encoding="utf-8") as fp:
             json.dump(data, fp)
+        _restrict_permissions(NAUTA_SESSION_FILE)
+
+        # Eliminar archivo antiguo de formato mixto si quedó de una versión previa.
+        if LEGACY_SESSION_FILE not in (NAUTA_SESSION_FILE, NAUTA_COOKIE_FILE):
+            _remove_file(LEGACY_SESSION_FILE)
 
     @classmethod
     def load(cls):
-        inst = object.__new__(cls)
-        inst.requests_session = cls._create_requests_session()
+        session_file = NAUTA_SESSION_FILE if os.path.exists(NAUTA_SESSION_FILE) else LEGACY_SESSION_FILE
+        if not os.path.exists(session_file):
+            raise NautaSessionException("No hay ninguna sesión guardada")
 
-        with open(NAUTA_SESSION_FILE, 'r') as fp:
-            inst.__dict__.update(
-                json.load(fp)
-            )
+        try:
+            with open(session_file, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (ValueError, OSError) as ex:
+            raise NautaSessionException("El archivo de sesión guardado es inválido o está corrupto") from ex
+
+        if not isinstance(data, dict):
+            raise NautaSessionException("El formato del archivo de sesión guardado no es válido")
+
+        inst = cls.__new__(cls)
+        inst.requests_session = cls._create_requests_session()
+        for field in cls._METADATA_FIELDS:
+            setattr(inst, field, data.get(field))
+
+        cookies = inst.requests_session.cookies
+        cookie_file = NAUTA_COOKIE_FILE if os.path.exists(NAUTA_COOKIE_FILE) else LEGACY_SESSION_FILE
+        if os.path.exists(cookie_file):
+            try:
+                cookies.load(cookie_file, ignore_discard=True, ignore_expires=True)
+            except (cookielib.LoadError, OSError):
+                # Cookies ilegibles o antiguas en formato incompatible: seguir con jar limpio.
+                inst.requests_session.cookies = cookielib.MozillaCookieJar(NAUTA_COOKIE_FILE)
 
         return inst
 
     def dispose(self):
-        self.requests_session.cookies.clear()
-        self.requests_session.cookies.save()
         try:
-            os.remove(NAUTA_SESSION_FILE)
-        except:
+            self.requests_session.cookies.clear()
+        except Exception:
             pass
+        self.requests_session.close()
+
+        for path in (NAUTA_SESSION_FILE, NAUTA_COOKIE_FILE, LEGACY_SESSION_FILE):
+            _remove_file(path)
 
     @classmethod
     def is_logged_in(cls):
-        return os.path.exists(NAUTA_SESSION_FILE)
+        return os.path.exists(NAUTA_SESSION_FILE) or os.path.exists(LEGACY_SESSION_FILE)
 
 
 class NautaProtocol(object):
@@ -104,59 +165,81 @@ class NautaProtocol(object):
     @classmethod
     def _get_inputs(cls, form_soup):
         return {
-            _["name"]: _.get("value", default=None)
-            for _ in form_soup.select("input[name]")
+            field["name"]: field.get("value", default=None)
+            for field in form_soup.select("input[name]")
         }
 
     @classmethod
     def is_connected(cls, timeout=3):
         try:
             r = requests.get(CHECK_PAGE, timeout=timeout)
-            return LOGIN_DOMAIN not in r.content;
-        except (requests.ConnectionError, requests.Timeout) as exception:
-            return False;
-        #return LOGIN_DOMAIN not in r.content
+            return LOGIN_DOMAIN not in r.content
+        except RequestException:
+            return False
 
     @classmethod
-    def create_session(cls):
+    def create_session(cls, timeout=DEFAULT_TIMEOUT):
         if cls.is_connected():
             if SessionObject.is_logged_in():
-                raise NautaPreLoginException("Hay una sessión abierta")
+                raise NautaPreLoginException("Hay una sesión abierta")
             else:
                 raise NautaPreLoginException("Hay una conexión activa")
 
         session = SessionObject()
-        resp = session.requests_session.get(LOGIN_URL)
-        if not resp.ok:
-            raise NautaPreLoginException("Failed to create session")
+        try:
+            resp = session.requests_session.get(LOGIN_URL, timeout=timeout)
+            if not resp.ok:
+                raise NautaPreLoginException(
+                    "Falló la creación de la sesión: {} - {}".format(resp.status_code, resp.reason)
+                )
 
-        soup = bs4.BeautifulSoup(resp.text, 'html.parser')
-        action = LOGIN_URL
-        data = cls._get_inputs(soup)
+            soup = bs4.BeautifulSoup(resp.text, 'html.parser')
+            action = LOGIN_URL
+            data = cls._get_inputs(soup)
 
-        # Now go to the login page
-        resp = session.requests_session.post(action, data)
-        soup = bs4.BeautifulSoup(resp.text, 'html.parser')
-        form_soup = soup.find("form", id="formulario")
+            # Now go to the login page
+            resp = session.requests_session.post(action, data=data, timeout=timeout)
+            if not resp.ok:
+                raise NautaPreLoginException(
+                    "Falló al obtener el formulario de inicio de sesión: {} - {}".format(resp.status_code, resp.reason)
+                )
 
-        session.login_action = form_soup["action"]
-        data = cls._get_inputs(form_soup)
+            soup = bs4.BeautifulSoup(resp.text, 'html.parser')
+            form_soup = soup.find("form", id="formulario")
+            if form_soup is None:
+                raise NautaPreLoginException(
+                    "No se encontró el formulario de inicio de sesión en la respuesta del portal"
+                )
 
-        session.csrfhw = data['CSRFHW']
-        session.wlanuserip = data['wlanuserip']
+            login_action = form_soup.get("action")
+            if not login_action:
+                raise NautaPreLoginException("El formulario de inicio de sesión no especifica 'action'")
 
-        return session
+            form_data = cls._get_inputs(form_soup)
+            if not form_data.get('CSRFHW') or not form_data.get('wlanuserip'):
+                raise NautaPreLoginException("No se encontraron los campos CSRFHW o wlanuserip en el formulario")
+
+            session.login_action = login_action
+            session.csrfhw = form_data['CSRFHW']
+            session.wlanuserip = form_data['wlanuserip']
+            return session
+        except Exception:
+            # No persistir cookies parciales de una sesión que no llegó a iniciarse.
+            session.requests_session.cookies.clear()
+            session.requests_session.close()
+            raise
 
     @classmethod
-    def login(cls, session, username, password):
+    def login(cls, session, username, password, timeout=DEFAULT_TIMEOUT):
         r = session.requests_session.post(
             session.login_action,
-            {
+            data={
                 "CSRFHW": session.csrfhw,
                 "wlanuserip": session.wlanuserip,
                 "username": username,
                 "password": password
-            }
+            },
+            timeout=timeout
         )
 
         if not r.ok:
@@ -167,38 +250,56 @@ class NautaProtocol(object):
                 )
             )
 
-        if not "online.do" in r.url:
-            soup = bs4.BeautifulSoup(r.text, "html.parser")
-            script_text = soup.find_all("script")[-1].get_text()
-            match = re.search(r'alert\(\"(?P<reason>[^\"]*?)\"\)', script_text)
+        if "online.do" not in r.url:
+            reason = cls._extract_error_reason(r.text)
             raise NautaLoginException(
                 "Falló el inicio de sesión: {}".format(
-                    match and match.groupdict().get("reason")
+                    reason or "credenciales inválidas o respuesta inesperada del portal"
                 )
             )
 
-        m = re.search(r'ATTRIBUTE_UUID=(\w+)&CSRFHW=', r.text)
-
-        return m.group(1) if m \
-            else None
-
-    @classmethod
-    def logout(cls, session, username):
-        logout_url = \
-            (
-                "https://secure.etecsa.net:8443/LogoutServlet?" +
-                "CSRFHW={}&" +
-                "username={}&" +
-                "ATTRIBUTE_UUID={}&" +
-                "wlanuserip={}"
-            ).format(
-                session.csrfhw,
-                username,
-                session.attribute_uuid,
-                session.wlanuserip
+        m = re.search(r'ATTRIBUTE_UUID=([A-Za-z0-9]+)(?:&|$)', r.text)
+        if not m:
+            raise NautaLoginException(
+                "Falló el inicio de sesión: no se encontró ATTRIBUTE_UUID en la respuesta del portal"
             )
 
-        response = session.requests_session.post(logout_url)
+        return m.group(1)
+
+    @classmethod
+    def _extract_error_reason(cls, html):
+        soup = bs4.BeautifulSoup(html, "html.parser")
+        ignored = ("alert window error", "???", "request error")
+        reasons = []
+        for script in soup.find_all("script"):
+            text = script.get_text() or ""
+            for match in re.finditer(r'alert\(\s*["\']([^"\']+)["\']\s*\)', text):
+                candidate = match.group(1).strip()
+                if candidate and not any(token in candidate.lower() for token in ignored):
+                    reasons.append(candidate)
+        return reasons[-1] if reasons else None
+
+    @classmethod
+    def logout(cls, session, username, timeout=DEFAULT_TIMEOUT):
+        if session is None:
+            raise NautaLogoutException("No hay información de sesión para cerrar la sesión")
+
+        effective_username = username or getattr(session, "username", None)
+        if not session.csrfhw or not session.attribute_uuid or not effective_username:
+            raise NautaLogoutException(
+                "Faltan datos de sesión (CSRFHW, ATTRIBUTE_UUID o username) para cerrar la sesión"
+            )
+
+        response = session.requests_session.post(
+            LOGOUT_URL,
+            params={
+                "CSRFHW": session.csrfhw,
+                "username": effective_username,
+                "ATTRIBUTE_UUID": session.attribute_uuid,
+                "wlanuserip": session.wlanuserip
+            },
+            timeout=timeout
+        )
         if not response.ok:
             raise NautaLogoutException(
                 "Fallo al cerrar la sesión: {} - {}".format(
@@ -215,32 +316,47 @@ class NautaProtocol(object):
             )
 
     @classmethod
-    def get_user_time(cls, session, username):
-
+    def get_user_time(cls, session, username, timeout=DEFAULT_TIMEOUT):
         r = session.requests_session.post(
-            "https://secure.etecsa.net:8443/EtecsaQueryServlet",
-            {
+            QUERY_URL,
+            data={
                 "op": "getLeftTime",
                 "ATTRIBUTE_UUID": session.attribute_uuid,
                 "CSRFHW": session.csrfhw,
                 "wlanuserip": session.wlanuserip,
                 "username": username,
-            }
+            },
+            timeout=timeout
         )
 
-        return r.text
+        if not r.ok:
+            raise NautaException(
+                "Fallo al obtener el tiempo restante: {} - {}".format(
+                    r.status_code,
+                    r.reason
+                )
+            )
+
+        text = (r.text or "").strip()
+        if not text:
+            raise NautaException("El portal devolvió una respuesta vacía para el tiempo restante")
+
+        if "errorop" in text.lower():
+            raise NautaException("No se pudo consultar el tiempo restante ({}): sesión expirada o inválida".format(text))
+
+        return text
 
     @classmethod
-    def get_user_credit(cls, session, username, password):
-
+    def get_user_credit(cls, session, username, password, timeout=DEFAULT_TIMEOUT):
         r = session.requests_session.post(
-            "https://secure.etecsa.net:8443/EtecsaQueryServlet",
-            {
+            QUERY_URL,
+            data={
                 "CSRFHW": session.csrfhw,
                 "wlanuserip": session.wlanuserip,
                 "username": username,
                 "password": password
-            }
+            },
+            timeout=timeout
         )
 
         if not r.ok:
@@ -268,14 +384,15 @@ class NautaProtocol(object):
 
 
 class NautaClient(object):
-    def __init__(self, user, password):
+    def __init__(self, user, password, timeout=DEFAULT_TIMEOUT):
         self.user = user
         self.password = password
+        self.timeout = timeout
         self.session = None
 
     def init_session(self):
-        self.session = NautaProtocol.create_session()
-        self.session.save()
+        self.session = NautaProtocol.create_session(timeout=self.timeout)
+        return self.session
 
     @property
     def is_logged_in(self):
@@ -285,14 +402,20 @@ class NautaClient(object):
         if not self.session:
             self.init_session()
 
-        self.session.attribute_uuid = NautaProtocol.login(
-            self.session,
-            self.user,
-            self.password
-        )
+        try:
+            self.session.attribute_uuid = NautaProtocol.login(
+                self.session,
+                self.user,
+                self.password,
+                timeout=self.timeout
+            )
+        except Exception:
+            # Un inicio de sesión fallido no debe dejar un archivo de sesión activa falso.
+            self.session.dispose()
+            self.session = None
+            raise
 
         self.session.save(self.user)
-
         return self
 
     @property
@@ -306,7 +429,8 @@ class NautaClient(object):
             return NautaProtocol.get_user_credit(
                 session=self.session,
                 username=self.user,
-                password=self.password
+                password=self.password,
+                timeout=self.timeout
             )
         finally:
             if self.session and dispose_session:
@@ -318,12 +442,17 @@ class NautaClient(object):
         dispose_session = False
         try:
             if not self.session:
-                dispose_session = True
-                self.session = SessionObject()
+                if SessionObject.is_logged_in():
+                    # Reutilizar la sesión guardada sin destruirla al terminar.
+                    self.load_last_session()
+                else:
+                    dispose_session = True
+                    self.init_session()
 
             return NautaProtocol.get_user_time(
                 session=self.session,
-                username=self.user,
+                username=self.user or self.session.username,
+                timeout=self.timeout
             )
         finally:
             if self.session and dispose_session:
@@ -331,31 +460,44 @@ class NautaClient(object):
                 self.session = None
 
     def logout(self):
+        if self.session is None:
+            self.load_last_session()
+
+        last_error = None
         for i in range(0, MAX_DISCONNECT_ATTEMPTS):
             try:
                 NautaProtocol.logout(
                     session=self.session,
-                    username=self.user,
+                    username=self.user or self.session.username,
+                    timeout=self.timeout,
                 )
                 self.session.dispose()
                 self.session = None
 
                 return
-            except RequestException:
-                time.sleep(1)
+            except RequestException as ex:
+                last_error = ex
+                if i < MAX_DISCONNECT_ATTEMPTS - 1:
+                    time.sleep(1)
 
         raise NautaLogoutException(
-            "Hay problemas en la red y no se puede cerrar la sessión.\n"
+            "Hay problemas en la red y no se puede cerrar la sesión ({}).\n"
             "Es posible que ya esté desconectado. Intente con '{} down' "
-            "dentro de unos minutos".format(prog_name)
+            "dentro de unos minutos".format(last_error, prog_name)
         )
 
     def load_last_session(self):
         self.session = SessionObject.load()
+        return self.session
 
     def __enter__(self):
-        pass
+        return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        # Solo cerrar si el archivo de sesión sigue existiendo: si desde otro
+        # terminal ejecutaron 'nauta down', la sesión ya se cerró y limpió.
         if SessionObject.is_logged_in():
             self.logout()
+        else:
+            self.session = None
+        return False
