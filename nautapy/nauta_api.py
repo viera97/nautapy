@@ -19,6 +19,7 @@ import http.cookiejar as cookielib
 import json
 import os
 import re
+import ssl
 import time
 import unicodedata
 from html import unescape as html_unescape
@@ -41,7 +42,23 @@ MAX_DISCONNECT_ATTEMPTS = 10
 DEFAULT_TIMEOUT = 10
 
 CHECK_PAGE = "http://www.cubadebate.cu/"
+# CHECK_PAGE (cubadebate.cu) responde a veces "403 Request forbidden by
+# administrative rules" (filtro de la propia red ETECSA) incluso habiendo internet.
+# Si no devuelve 200/204 limpio, confirmamos con sondas estándar sin redirección.
+CHECK_FALLBACK_PAGES = (
+    "http://connectivitycheck.gstatic.com/generate_204",
+    "http://detectportal.firefox.com/success.txt",
+)
 LOGIN_DOMAIN = b"secure.etecsa.net"
+# El servidor OpenAS de secure.etecsa.net:8443 solo negocia TLSv1.2 con ciphers CBC
+# con MAC SHA-1 (p. ej. ECDHE-RSA-AES128-SHA). OpenSSL 3 / urllib3 2.x excluyen SHA-1
+# (!SHA1) en su lista por defecto y el portal corta el socket (SSLEOFError).
+# Mantenemos los AEAD modernos preferidos al principio y los CBC compatibles detrás,
+# sin bajar SECLEVEL ni desactivar la verificación del certificado.
+ETECSA_COMPAT_CIPHERS = (
+    "ECDH+AESGCM:ECDH+CHACHA20:DHE+AESGCM:DHE+CHACHA20:ECDH+AES:DH+AES:"
+    "RSA+AESGCM:RSA+AES:!aNULL:!eNULL:!MD5:!DSS"
+)
 LOGIN_URL = "https://secure.etecsa.net:8443"
 LOGOUT_URL = "https://secure.etecsa.net:8443/LogoutServlet"
 QUERY_URL = "https://secure.etecsa.net:8443/EtecsaQueryServlet"
@@ -169,6 +186,24 @@ def _response_text(response):
     return response.text
 
 
+class _ETECSAHTTPAdapter(requests.adapters.HTTPAdapter):
+    """HTTPAdapter HTTPS que ofrece los ciphers compatibles con el portal ETECSA."""
+
+    @staticmethod
+    def _build_ssl_context():
+        ctx = ssl.create_default_context()
+        ctx.set_ciphers(ETECSA_COMPAT_CIPHERS)
+        return ctx
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs.setdefault("ssl_context", self._build_ssl_context())
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs.setdefault("ssl_context", self._build_ssl_context())
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+
 class SessionObject(object):
     _METADATA_FIELDS = ("login_action", "csrfhw", "wlanuserip", "attribute_uuid", "username")
 
@@ -184,6 +219,7 @@ class SessionObject(object):
     @classmethod
     def _create_requests_session(cls):
         requests_session = requests.Session()
+        requests_session.mount("https://", _ETECSAHTTPAdapter())
         requests_session.cookies = cookielib.MozillaCookieJar(NAUTA_COOKIE_FILE)
         return requests_session
 
@@ -274,11 +310,24 @@ class NautaProtocol(object):
 
     @classmethod
     def is_connected(cls, timeout=3):
-        try:
-            r = requests.get(CHECK_PAGE, timeout=timeout)
-            return LOGIN_DOMAIN not in r.content
-        except RequestException:
-            return False
+        portal_domain = LOGIN_DOMAIN.decode("ascii")
+        for url in (CHECK_PAGE,) + tuple(CHECK_FALLBACK_PAGES):
+            try:
+                # Sin seguir redirecciones: en portal cautivo evita hacer un handshake
+                # TLS contra el propio portal y detecta el 302 de inmediato.
+                r = requests.get(url, timeout=timeout, allow_redirects=False)
+            except RequestException:
+                continue
+
+            location = r.headers.get("Location", "") if r.headers else ""
+            content = r.content or b""
+            if LOGIN_DOMAIN in content or portal_domain in location or portal_domain in (r.url or ""):
+                # El portal cautivo interceptó la petición: no hay internet libre.
+                return False
+            if r.status_code in (200, 204):
+                return True
+            # Otro código (p. ej. 403 de un filtro en CHECK_PAGE): probar fallback.
+        return False
 
     @classmethod
     def create_session(cls, timeout=DEFAULT_TIMEOUT):

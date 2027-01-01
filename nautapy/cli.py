@@ -541,8 +541,12 @@ def main(argv=None):
     except NautaException as ex:
         print(str(ex) or ex.__class__.__name__, file=sys.stderr)
         return 1
-    except RequestException:
-        print("Hubo un problema en la red, por favor revise su conexión", file=sys.stderr)
+    except RequestException as ex:
+        detail = str(ex).strip() or ex.__class__.__name__
+        print(
+            "Hubo un problema en la red, por favor revise su conexión ({})".format(detail),
+            file=sys.stderr
+        )
         return 1
     except KeyboardInterrupt:
         print("\nOperación cancelada por el usuario", file=sys.stderr)

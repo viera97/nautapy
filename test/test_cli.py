@@ -189,6 +189,18 @@ def test_main_handles_network_error(capsys):
     assert "problema en la red" in captured.err
 
 
+def test_main_network_error_shows_underlying_detail(capsys):
+    from requests.exceptions import SSLError
+
+    with patch.object(NautaProtocol, "is_connected", side_effect=SSLError("EOF occurred in violation of protocol")):
+        rc = cli.main(["is-online"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "problema en la red" in captured.err
+    assert "EOF occurred in violation of protocol" in captured.err
+
+
 def test_main_handles_nauta_exception_with_exit_code_1(capsys):
     with patch.object(NautaProtocol, "is_connected", side_effect=NautaLoginException("login malo")):
         rc = cli.main(["is-online"])

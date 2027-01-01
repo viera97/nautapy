@@ -1,6 +1,7 @@
 import http.cookiejar as cookielib
 import json
 import os
+import ssl
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,6 +17,7 @@ from nautapy.exceptions import (
     NautaSessionException,
 )
 from nautapy.nauta_api import (
+    CHECK_FALLBACK_PAGES,
     CHECK_PAGE,
     DEFAULT_TIMEOUT,
     LOGIN_URL,
@@ -78,6 +80,78 @@ def test_is_connected_handles_all_request_exceptions(monkeypatch, error):
 
     monkeypatch.setattr(requests, "get", raise_error)
     assert NautaProtocol.is_connected() is False
+
+
+def test_is_connected_403_on_check_page_uses_fallback_generate_204(requests_mock):
+    # En la red ETECSA cubadebate.cu puede responder 403 aun habiendo internet.
+    requests_mock.get(
+        CHECK_PAGE,
+        status_code=403,
+        text="<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>",
+    )
+    m_fallback = requests_mock.get(CHECK_FALLBACK_PAGES[0], status_code=204, text="")
+
+    assert NautaProtocol.is_connected() is True
+    assert m_fallback.called
+
+
+def test_is_connected_redirect_to_portal_returns_false_without_following(requests_mock):
+    m_check = requests_mock.get(
+        CHECK_PAGE,
+        status_code=302,
+        headers={"Location": "https://secure.etecsa.net:8443/"},
+        text="",
+    )
+    # Si requests intentara seguir el redirect, fallaría porque esta URL no está mockeada.
+    assert NautaProtocol.is_connected() is False
+    assert m_check.call_count == 1
+    assert requests_mock.call_count == 1
+
+
+def test_is_connected_html_intercepted_by_portal_returns_false_without_fallback(requests_mock):
+    requests_mock.get(CHECK_PAGE, status_code=200, text="<html>https://secure.etecsa.net:8443</html>")
+    assert NautaProtocol.is_connected() is False
+    assert requests_mock.call_count == 1
+
+
+def test_is_connected_false_when_check_and_fallbacks_fail_or_non_200(requests_mock):
+    requests_mock.get(CHECK_PAGE, status_code=503, text="Service Unavailable")
+    requests_mock.get(CHECK_FALLBACK_PAGES[0], status_code=200, text="secure.etecsa.net login")
+    assert NautaProtocol.is_connected() is False
+
+    requests_mock.reset()
+    requests_mock.get(CHECK_PAGE, status_code=403, text="Forbidden")
+    requests_mock.get(CHECK_FALLBACK_PAGES[0], exc=requests.Timeout("timeout"))
+    requests_mock.get(CHECK_FALLBACK_PAGES[1], status_code=502, text="Bad Gateway")
+    assert NautaProtocol.is_connected() is False
+
+
+# ---------------------------------------------------------------------------
+# Compatibilidad TLS con el portal ETECSA (OpenAS / TLSv1.2 ECDHE-RSA-AES128-SHA)
+# ---------------------------------------------------------------------------
+
+def test_etecsa_ssl_context_keeps_cert_verification_and_adds_sha1_cbc_ciphers():
+    ctx = nauta_api._ETECSAHTTPAdapter._build_ssl_context()
+    cipher_names = {c["name"] for c in ctx.get_ciphers()}
+
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
+    assert "ECDHE-RSA-AES128-SHA" in cipher_names
+    assert "ECDHE-RSA-AES256-SHA" in cipher_names
+
+
+def test_session_mounts_etecsa_tls_adapter_with_context_in_poolmanager():
+    s = SessionObject()
+    try:
+        adapter = s.requests_session.get_adapter(LOGIN_URL)
+        assert isinstance(adapter, nauta_api._ETECSAHTTPAdapter)
+        ctx = adapter.poolmanager.connection_pool_kw.get("ssl_context")
+        assert ctx is not None
+        assert "ECDHE-RSA-AES128-SHA" in {c["name"] for c in ctx.get_ciphers()}
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+    finally:
+        s.requests_session.close()
 
 
 # ---------------------------------------------------------------------------
